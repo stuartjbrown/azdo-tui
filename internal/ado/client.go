@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	neturl "net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,14 +20,18 @@ const (
 	maxStepErrors      = 20  // error messages reported per step
 )
 
-// Client fetches pull request data through a Runner.
+// Client fetches pull request data through a Runner, and over REST once EnableREST was called.
 type Client struct {
-	run     Runner
-	Org     string
-	Project string
+	run       Runner
+	rest      *restClient   // nil: every read goes through az
+	fallbacks chan struct{} // a slot for each az process that stands in for a REST read
+	Org       string
+	Project   string
 
 	mu            sync.Mutex
+	me            identity            // the user the REST token belongs to
 	configRead    bool                // `az devops configure -l` was read
+	configOrg     string              // ... its organization URL
 	configProject string              // ... and its project
 	meta          map[int][2]string   // pipeline id → repository id, default branch
 	branches      map[string][]string // repository id → branch names
@@ -34,7 +39,7 @@ type Client struct {
 
 // NewClient returns a Client. Empty org/project fall back to `az devops configure` defaults.
 func NewClient(r Runner, org, project string) *Client {
-	return &Client{run: r, Org: org, Project: project}
+	return &Client{run: r, fallbacks: make(chan struct{}, maxFallbackRuns), Org: org, Project: project}
 }
 
 func (c *Client) scope(args ...string) []string {
@@ -58,10 +63,13 @@ func (c *Client) getJSON(ctx context.Context, out any, args ...string) error {
 	return nil
 }
 
-// CurrentUser returns the UPN of the logged-in az user. It asks Microsoft
-// Graph first; when that token is unavailable or expired it falls back to the
+// CurrentUser returns the UPN of the logged-in az user. Over REST Azure DevOps
+// itself tells who is signed in. Otherwise it asks Microsoft Graph first; when that token is unavailable or expired it falls back to the
 // account name `az account show` reports, which needs no Graph access.
 func (c *Client) CurrentUser(ctx context.Context) (string, error) {
+	if me := c.connectedUser(ctx); me.account != "" {
+		return me.account, nil
+	}
 	upn, err := c.graphUser(ctx)
 	if err == nil {
 		return upn, nil
@@ -75,6 +83,38 @@ func (c *Client) CurrentUser(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return acct.User.Name, nil
+}
+
+// identity is the signed-in user as Azure DevOps knows them.
+type identity struct{ id, account string }
+
+// connectedUser returns the user the REST token belongs to, asked once; it is empty when REST is unavailable.
+func (c *Client) connectedUser(ctx context.Context) identity {
+	c.mu.Lock()
+	me := c.me
+	c.mu.Unlock()
+	if me.id != "" || c.rest == nil {
+		return me
+	}
+	var data struct {
+		User struct {
+			ID         string `json:"id"`
+			Properties struct {
+				Account struct {
+					Value string `json:"$value"`
+				} `json:"Account"`
+			} `json:"properties"`
+		} `json:"authenticatedUser"`
+	}
+	r := request{org: c.organization(ctx), path: []string{"_apis", "connectionData"}, query: neturl.Values{"api-version": {"7.1-preview"}}}
+	if c.rest.do(ctx, r, &data) != nil {
+		return identity{} // the caller has another way to find out, which reports its own error
+	}
+	me = identity{id: data.User.ID, account: data.User.Properties.Account.Value}
+	c.mu.Lock()
+	c.me = me
+	c.mu.Unlock()
+	return me
 }
 
 func (c *Client) graphUser(ctx context.Context) (string, error) {
@@ -116,10 +156,8 @@ func (c *Client) List(ctx context.Context, upn string, q ListQuery) (Page, error
 	if q.Role != RoleCreator && q.Role != RoleReviewer {
 		return Page{}, fmt.Errorf("unknown role %q", q.Role)
 	}
-	var prs []PR
-	args := c.scope("repos", "pr", "list", "--status", q.Status, "--"+q.Role, upn,
-		"--top", strconv.Itoa(q.Top), "--skip", strconv.Itoa(q.Skip))
-	if err := c.getJSON(ctx, &prs, args...); err != nil {
+	var prs list[PR]
+	if err := c.read(ctx, &prs, c.listRead(ctx, upn, q)); err != nil {
 		return Page{}, err
 	}
 	page := Page{Raw: len(prs), More: q.Top > 0 && len(prs) >= q.Top}
@@ -132,13 +170,33 @@ func (c *Client) List(ctx context.Context, upn string, q ListQuery) (Page, error
 	return page, nil
 }
 
+// listRead describes reading a page of PRs. REST selects people by id, which is only known for the signed-in user.
+func (c *Client) listRead(ctx context.Context, upn string, q ListQuery) request {
+	top, skip := strconv.Itoa(q.Top), strconv.Itoa(q.Skip)
+	r := request{az: c.azCommand(c.scope("repos", "pr", "list", "--status", q.Status, "--"+q.Role, upn, "--top", top, "--skip", skip)...)}
+	me := c.connectedUser(ctx)
+	if me.id == "" || !strings.EqualFold(me.account, upn) {
+		return r
+	}
+	project := c.Project
+	if project == "" {
+		_, project = c.configured(ctx)
+	}
+	if project != "" { // without one, the whole organization is listed
+		r.path = append(r.path, project)
+	}
+	r.path = append(r.path, "_apis", "git", "pullrequests")
+	r.query = neturl.Values{"searchCriteria.status": {q.Status}, "searchCriteria." + q.Role + "Id": {me.id}, "$top": {top}, "$skip": {skip}}
+	return r
+}
+
 // Details loads policies and comment threads for a PR concurrently.
 func (c *Client) Details(ctx context.Context, pr PR) Details {
 	var d Details
 	var errPolicies, errThreads, errConflicts error
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); d.Policies, errPolicies = c.Policies(ctx, pr.ID) }()
+	go func() { defer wg.Done(); d.Policies, errPolicies = c.Policies(ctx, pr) }()
 	go func() { defer wg.Done(); d.Threads, errThreads = c.Threads(ctx, pr) }()
 	if pr.HasConflicts() { // an extra call only where it is needed: the network can be slow
 		wg.Add(1)
@@ -150,8 +208,8 @@ func (c *Client) Details(ctx context.Context, pr PR) Details {
 }
 
 // Policies returns the policy evaluations of a PR.
-func (c *Client) Policies(ctx context.Context, id int) ([]Policy, error) {
-	var raw []struct {
+func (c *Client) Policies(ctx context.Context, pr PR) ([]Policy, error) {
+	var raw list[struct {
 		Status        string `json:"status"`
 		EvaluationID  string `json:"evaluationId"`
 		Configuration struct {
@@ -163,9 +221,14 @@ func (c *Client) Policies(ctx context.Context, id int) ([]Policy, error) {
 		Context *struct {
 			BuildID int `json:"buildId"`
 		} `json:"context"`
+	}]
+	id, projectID := strconv.Itoa(pr.ID), pr.Repository.Project.ID
+	r := request{
+		path:  []string{projectID, "_apis", "policy", "evaluations"},
+		query: neturl.Values{"artifactId": {"vstfs:///CodeReview/CodeReviewId/" + projectID + "/" + id}, "api-version": {"7.1-preview.1"}},
+		az:    c.azCommand(c.scope("repos", "pr", "policy", "list", "--id", id)...),
 	}
-	args := c.scope("repos", "pr", "policy", "list", "--id", strconv.Itoa(id))
-	if err := c.getJSON(ctx, &raw, args...); err != nil {
+	if err := c.read(ctx, &raw, r); err != nil {
 		return nil, err
 	}
 	out := make([]Policy, 0, len(raw))
@@ -211,9 +274,7 @@ type conflictsResponse struct {
 // Conflicts returns the unresolved merge conflicts of a PR.
 func (c *Client) Conflicts(ctx context.Context, pr PR) ([]Conflict, error) {
 	var resp conflictsResponse
-	args := c.invokeArgs("git", "pullRequestConflicts", "project="+c.projectFor(pr),
-		"repositoryId="+pr.Repository.ID, "pullRequestId="+strconv.Itoa(pr.ID))
-	if err := c.getJSON(ctx, &resp, args...); err != nil {
+	if err := c.read(ctx, &resp, c.pullRequestRead(pr, "pullRequestConflicts", "conflicts")); err != nil {
 		return nil, err
 	}
 	var out []Conflict
@@ -233,9 +294,7 @@ func (c *Client) Conflicts(ctx context.Context, pr PR) ([]Conflict, error) {
 // Threads returns the human (non-system) comment threads of a PR.
 func (c *Client) Threads(ctx context.Context, pr PR) ([]Thread, error) {
 	var resp threadsResponse
-	args := c.invokeArgs("git", "pullRequestThreads", "project="+c.projectFor(pr),
-		"repositoryId="+pr.Repository.ID, "pullRequestId="+strconv.Itoa(pr.ID))
-	if err := c.getJSON(ctx, &resp, args...); err != nil {
+	if err := c.read(ctx, &resp, c.pullRequestRead(pr, "pullRequestThreads", "threads")); err != nil {
 		return nil, err
 	}
 	var out []Thread
@@ -260,6 +319,20 @@ func (c *Client) Threads(ctx context.Context, pr PR) ([]Thread, error) {
 	return out, nil
 }
 
+// pullRequestRead describes reading a collection of a PR; invoke is the name `az devops invoke` knows it by.
+func (c *Client) pullRequestRead(pr PR, invoke, collection string) request {
+	project, id := c.projectFor(pr), strconv.Itoa(pr.ID)
+	return request{
+		path: pullRequestPath(project, pr, collection),
+		az: c.azCommand(c.invokeArgs("git", invoke, "project="+project,
+			"repositoryId="+pr.Repository.ID, "pullRequestId="+id)...),
+	}
+}
+
+func pullRequestPath(project string, pr PR, collection string) []string {
+	return []string{project, "_apis", "git", "repositories", pr.Repository.ID, "pullRequests", strconv.Itoa(pr.ID), collection}
+}
+
 func (c *Client) projectFor(pr PR) string {
 	if c.Project != "" {
 		return c.Project
@@ -276,6 +349,13 @@ func (c *Client) invokeArgs(area, resource string, route ...string) []string {
 		args = append(args, "--org", c.Org)
 	}
 	return args
+}
+
+func (c *Client) timelineRead(project, buildID string) request {
+	return request{
+		path: []string{project, "_apis", "build", "builds", buildID, "timeline"},
+		az:   c.azCommand(c.invokeArgs("build", "timeline", "project="+project, "buildId="+buildID)...),
+	}
 }
 
 type failedRecord struct {
@@ -300,8 +380,7 @@ func (c *Client) FailedBuild(ctx context.Context, pr PR, buildID int) (*FailedBu
 	}
 	id := strconv.Itoa(buildID)
 	project := c.projectFor(pr)
-	args := c.invokeArgs("build", "timeline", "project="+project, "buildId="+id)
-	if err := c.getJSON(ctx, &tl, args...); err != nil {
+	if err := c.read(ctx, &tl, c.timelineRead(project, id)); err != nil {
 		return nil, err
 	}
 	var failed []failedRecord
@@ -380,14 +459,16 @@ func (c *Client) logTail(ctx context.Context, project, buildID string, logID, n 
 }
 
 func (c *Client) logLines(ctx context.Context, project, buildID string, logID int) ([]string, error) {
-	args := c.invokeArgs("build", "logs", "project="+project, "buildId="+buildID, "logId="+strconv.Itoa(logID))
-	var resp struct {
-		Value []string `json:"value"`
+	id := strconv.Itoa(logID)
+	r := request{
+		path: []string{project, "_apis", "build", "builds", buildID, "logs", id},
+		az:   c.azCommand(c.invokeArgs("build", "logs", "project="+project, "buildId="+buildID, "logId="+id)...),
 	}
-	if err := c.getJSON(ctx, &resp, args...); err != nil {
+	var lines list[string]
+	if err := c.read(ctx, &lines, r); err != nil {
 		return nil, err
 	}
-	return resp.Value, nil
+	return lines, nil
 }
 
 // BuildLog returns the complete log of one build step.
@@ -435,7 +516,11 @@ func (c *Client) Build(ctx context.Context, pr PR, buildID int) (Build, error) {
 			} `json:"log"`
 		} `json:"records"`
 	}
-	id := strconv.Itoa(buildID)
+	id, project := strconv.Itoa(buildID), c.projectFor(pr)
+	runRead := request{
+		path: []string{project, "_apis", "build", "builds", id},
+		az:   c.azCommand(c.scope("pipelines", "runs", "show", "--id", id)...),
+	}
 	// Both calls are needed: when one fails the other is cancelled, and the first error is the one reported.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -450,11 +535,11 @@ func (c *Client) Build(ctx context.Context, pr PR, buildID int) (Build, error) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		fail(c.getJSON(ctx, &run, c.scope("pipelines", "runs", "show", "--id", id)...))
+		fail(c.read(ctx, &run, runRead))
 	}()
 	go func() {
 		defer wg.Done()
-		fail(c.getJSON(ctx, &tl, c.invokeArgs("build", "timeline", "project="+c.projectFor(pr), "buildId="+id)...))
+		fail(c.read(ctx, &tl, c.timelineRead(project, id)))
 	}()
 	wg.Wait()
 	if first != nil {
@@ -536,16 +621,20 @@ func (c *Client) RemoveReviewer(ctx context.Context, pr PR, who string) error {
 
 // Reviewers returns the current reviewers of a PR.
 func (c *Client) Reviewers(ctx context.Context, pr PR) ([]Reviewer, error) {
-	var out []Reviewer
-	if err := c.getJSON(ctx, &out, c.orgScope("repos", "pr", "reviewer", "list", "--id", strconv.Itoa(pr.ID))...); err != nil {
+	var out list[Reviewer]
+	r := request{
+		path: pullRequestPath(c.projectFor(pr), pr, "reviewers"),
+		az:   c.azCommand(c.orgScope("repos", "pr", "reviewer", "list", "--id", strconv.Itoa(pr.ID))...),
+	}
+	if err := c.read(ctx, &out, r); err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
 const (
-	adoResourceID = "499b84ac-1321-427f-aa17-267ca6975798" // Azure DevOps, for az rest tokens
-	minSearchLen  = 2
+	minSearchLen          = 2
+	identityPickerVersion = "7.1-preview.1"
 )
 
 // SearchPeople looks up users and groups of the organization whose name or
@@ -579,10 +668,16 @@ func (c *Client) SearchPeople(ctx context.Context, pr PR, query string) ([]Perso
 			} `json:"identities"`
 		} `json:"results"`
 	}
-	args := []string{"rest", "--method", "post", "--resource", adoResourceID,
-		"--url", org + "/_apis/IdentityPicker/Identities?api-version=7.1-preview.1",
-		"--headers", "Content-Type=application/json", "--body", string(body)}
-	if err := c.getJSON(ctx, &resp, args...); err != nil {
+	r := request{
+		org:   org,
+		path:  []string{"_apis", "IdentityPicker", "Identities"},
+		query: neturl.Values{"api-version": {identityPickerVersion}},
+		body:  body,
+		az: c.azCommand("rest", "--method", "post", "--resource", adoResourceID,
+			"--url", org+"/_apis/IdentityPicker/Identities?api-version="+identityPickerVersion,
+			"--headers", "Content-Type=application/json", "--body", string(body)),
+	}
+	if err := c.read(ctx, &resp, r); err != nil {
 		return nil, err
 	}
 	var out []Person

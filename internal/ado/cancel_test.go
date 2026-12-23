@@ -8,23 +8,26 @@ import (
 	"time"
 )
 
-// siblingRunner fails the "runs show" call at once and makes the timeline call wait until its context ends.
+// siblingRunner fails the "runs show" call as soon as the timeline call is running, and makes the timeline call wait until its context ends.
 type siblingRunner struct {
-	timelineEnded chan error
+	timelineStarted chan struct{}
+	timelineEnded   chan error
 }
 
 func (s *siblingRunner) Run(ctx context.Context, args ...string) ([]byte, error) {
 	joined := strings.Join(args, " ")
 	if strings.Contains(joined, "timeline") {
+		close(s.timelineStarted)
 		<-ctx.Done()
 		s.timelineEnded <- ctx.Err()
 		return nil, errors.New("signal: killed") // what exec reports for a killed process
 	}
+	<-s.timelineStarted
 	return nil, errors.New("boom: runs show failed")
 }
 
 func TestBuildCancelsTheOtherCallWhenOneFails(t *testing.T) {
-	r := &siblingRunner{timelineEnded: make(chan error, 1)}
+	r := &siblingRunner{timelineStarted: make(chan struct{}), timelineEnded: make(chan error, 1)}
 	done := make(chan error, 1)
 	go func() {
 		_, err := NewClient(r, "", "Demo").Build(context.Background(), PR{}, 7)

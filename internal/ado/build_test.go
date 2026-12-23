@@ -185,7 +185,7 @@ func TestRequeue(t *testing.T) {
 
 func TestPoliciesCarryEvaluationID(t *testing.T) {
 	f := &fakeRunner{responses: map[string]string{"policy list": `[{"status":"rejected","evaluationId":"ev-9","configuration":{"type":{"displayName":"Build"}},"context":{"buildId":3}}]`}}
-	ps, err := NewClient(f, "", "").Policies(context.Background(), 1)
+	ps, err := NewClient(f, "", "").Policies(context.Background(), PR{ID: 1})
 	if err != nil || ps[0].EvaluationID != "ev-9" {
 		t.Fatalf("got %+v, %v", ps, err)
 	}

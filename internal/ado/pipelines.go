@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	neturl "net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -111,21 +112,40 @@ func (p Pipeline) LastURL() string {
 	return p.Last.URL
 }
 
-// configuredProject is the default project of `az devops configure`, read once ("" if there is none).
-func (c *Client) configuredProject(ctx context.Context) string {
+// configured returns the defaults of `az devops configure`, read once ("" for what is not set).
+func (c *Client) configured(ctx context.Context) (org, project string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.configRead {
-		c.configRead = true
-		if out, err := c.run.Run(ctx, "devops", "configure", "-l"); err == nil {
-			for _, line := range strings.Split(string(out), "\n") {
-				if k, v, ok := strings.Cut(line, "="); ok && strings.TrimSpace(k) == "project" {
-					c.configProject = strings.TrimSpace(v)
-				}
-			}
+		out, err := c.run.Run(ctx, "devops", "configure", "-l")
+		c.configRead = ctx.Err() == nil // a cancelled read says nothing: the next caller asks again
+		if err == nil {
+			c.configOrg, c.configProject = parseConfig(string(out))
 		}
 	}
-	return c.configProject
+	return c.configOrg, c.configProject
+}
+
+func parseConfig(out string) (org, project string) {
+	for _, line := range strings.Split(out, "\n") {
+		k, v, _ := strings.Cut(line, "=")
+		switch strings.TrimSpace(k) {
+		case "organization":
+			org = strings.TrimSpace(v)
+		case "project":
+			project = strings.TrimSpace(v)
+		}
+	}
+	return org, project
+}
+
+// organization is the organization URL: the one given on the command line, else the az default.
+func (c *Client) organization(ctx context.Context) string {
+	if c.Org != "" {
+		return c.Org
+	}
+	org, _ := c.configured(ctx)
+	return org
 }
 
 // pipelineProject is the project to query: the one given on the command line, the az default, else the hint.
@@ -133,7 +153,7 @@ func (c *Client) pipelineProject(ctx context.Context, hint string) (string, erro
 	if c.Project != "" {
 		return c.Project, nil
 	}
-	if p := c.configuredProject(ctx); p != "" {
+	if _, p := c.configured(ctx); p != "" {
 		return p, nil
 	}
 	if hint != "" {
@@ -161,8 +181,13 @@ func (c *Client) Pipelines(ctx context.Context, projectHint string) ([]Pipeline,
 			LatestBuild *rawRun `json:"latestBuild"`
 		} `json:"value"`
 	}
-	args := append(c.invokeArgs("build", "definitions", "project="+project), "--query-parameters", "includeLatestBuilds=true", "$top=1000")
-	if err := c.getJSON(ctx, &resp, args...); err != nil {
+	r := request{
+		path:  []string{project, "_apis", "build", "definitions"},
+		query: neturl.Values{"includeLatestBuilds": {"true"}, "$top": {"1000"}},
+		az: c.azCommand(append(c.invokeArgs("build", "definitions", "project="+project),
+			"--query-parameters", "includeLatestBuilds=true", "$top=1000")...),
+	}
+	if err := c.read(ctx, &resp, r); err != nil {
 		return nil, err
 	}
 	out := make([]Pipeline, 0, len(resp.Value))
@@ -187,12 +212,17 @@ func (c *Client) Runs(ctx context.Context, p Pipeline, before time.Time) (RunPag
 	var resp struct {
 		Value []rawRun `json:"value"`
 	}
-	query := []string{"definitions=" + strconv.Itoa(p.ID), "queryOrder=queueTimeDescending", "$top=" + strconv.Itoa(RunsPageSize)}
+	id, top := strconv.Itoa(p.ID), strconv.Itoa(RunsPageSize)
+	query := neturl.Values{"definitions": {id}, "queryOrder": {"queueTimeDescending"}, "$top": {top}}
+	args := append(c.invokeArgs("build", "builds", "project="+p.Project),
+		"--query-parameters", "definitions="+id, "queryOrder=queueTimeDescending", "$top="+top)
 	if !before.IsZero() {
-		query = append(query, "maxTime="+before.UTC().Format(time.RFC3339Nano))
+		maxTime := before.UTC().Format(time.RFC3339Nano)
+		query.Set("maxTime", maxTime)
+		args = append(args, "maxTime="+maxTime)
 	}
-	args := append(c.invokeArgs("build", "builds", "project="+p.Project), append([]string{"--query-parameters"}, query...)...)
-	if err := c.getJSON(ctx, &resp, args...); err != nil {
+	r := request{path: []string{p.Project, "_apis", "build", "builds"}, query: query, az: c.azCommand(args...)}
+	if err := c.read(ctx, &resp, r); err != nil {
 		return RunPage{}, err
 	}
 	page := RunPage{More: len(resp.Value) >= RunsPageSize}
@@ -216,7 +246,12 @@ func (c *Client) pipelineMeta(ctx context.Context, p Pipeline) (repoID, branch s
 			DefaultBranch string `json:"defaultBranch"`
 		} `json:"repository"`
 	}
-	if err = c.getJSON(ctx, &show, c.orgProject(p.Project, "pipelines", "show", "--id", strconv.Itoa(p.ID))...); err != nil {
+	id := strconv.Itoa(p.ID)
+	r := request{
+		path: []string{p.Project, "_apis", "build", "definitions", id},
+		az:   c.azCommand(c.orgProject(p.Project, "pipelines", "show", "--id", id)...),
+	}
+	if err = c.read(ctx, &show, r); err != nil {
 		return "", "", err
 	}
 	repoID, branch = show.Repository.ID, strings.TrimPrefix(show.Repository.DefaultBranch, "refs/heads/")
@@ -243,10 +278,15 @@ func (c *Client) Branches(ctx context.Context, project, repoID string) ([]string
 	if ok {
 		return cached, nil
 	}
-	var refs []struct {
+	var refs list[struct {
 		Name string `json:"name"`
+	}]
+	r := request{
+		path:  []string{project, "_apis", "git", "repositories", repoID, "refs"},
+		query: neturl.Values{"filter": {"heads/"}},
+		az:    c.azCommand(c.orgProject(project, "repos", "ref", "list", "--repository", repoID, "--filter", "heads/")...),
 	}
-	if err := c.getJSON(ctx, &refs, c.orgProject(project, "repos", "ref", "list", "--repository", repoID, "--filter", "heads/")...); err != nil {
+	if err := c.read(ctx, &refs, r); err != nil {
 		return nil, err
 	}
 	names := make([]string, 0, len(refs))
@@ -284,7 +324,7 @@ func newRunBody(branch string, params map[string]string) runBody {
 // writeFile is os.WriteFile, replaced in tests to reach the error path.
 var writeFile = os.WriteFile
 
-// post sends body to a pipelines resource (runs, preview) of a pipeline and decodes the answer.
+// post sends body to a pipelines resource (runs, preview) of a pipeline through az and decodes the answer.
 func (c *Client) post(ctx context.Context, p Pipeline, resource string, body runBody, out any) error {
 	dir, err := os.MkdirTemp("", "azdo-tui-")
 	if err != nil {
@@ -316,7 +356,13 @@ func (c *Client) RunForm(ctx context.Context, p Pipeline, branch string, params 
 	var resp struct {
 		FinalYaml string `json:"finalYaml"`
 	}
-	if err := c.post(ctx, p, "preview", body, &resp); err != nil {
+	data, _ := json.Marshal(body) // cannot fail: only strings and booleans
+	r := request{                 // a POST, but a preview queues nothing
+		path: []string{p.Project, "_apis", "pipelines", strconv.Itoa(p.ID), "preview"},
+		body: data,
+		az:   func(ctx context.Context, out any) error { return c.post(ctx, p, "preview", body, out) },
+	}
+	if err := c.read(ctx, &resp, r); err != nil {
 		return RunForm{}, err
 	}
 	form, err := ParseRunForm(resp.FinalYaml)
