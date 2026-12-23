@@ -5,7 +5,7 @@
 A terminal dashboard for your open Azure DevOps pull requests, with Claude embedded to fix them.
 
 - See checks, comments, reviews and conflicts of your pull requests at a glance.
-- Complete, abandon, draft and re-queue pull requests, and manage their reviewers.
+- Complete (now or automatically once all policies pass), abandon, draft and re-queue pull requests, and manage their reviewers.
 - Browse and start pipelines, and read their logs.
 - Hand a pull request with all its issues to Claude, in its own git worktree.
 
@@ -93,8 +93,10 @@ Three tabs: *Mine* (open pull requests you created), *Reviewing* (open ones you 
 | Comments (*Mine* only) | active / total threads |
 | Age | since creation; on *Completed* it is *Closed*, since completion |
 
+At the start of a row, `◆` / `◇` mark a running / finished Claude session, and `»` a pull request with auto-complete on.
+
 On *Reviewing* and *Completed*, checks and comments load when you open a pull request. *Completed* loads when first opened and is
-read-only (no `c`, `m`, `d`, `X`, `R` or reviewer changes).
+read-only (no `c`, `m`, `a`, `d`, `X`, `R` or reviewer changes).
 
 Pull requests load in pages (100 open, 50 completed) as you scroll. A `+` after a tab's count, as in `Completed (50+)`, means there
 are more. Sorting and filtering cover the pull requests loaded so far; the default order is newest first.
@@ -145,6 +147,7 @@ asks whether to send the current list to Claude: `y` pastes it into Claude's inp
 | `esc` / `q` | close a finished Claude pane |
 | `b` | (detail) drill into the PR's build: step tree, issues; `enter` on a step shows its log |
 | `m` | (detail) complete the PR after a confirmation; squash merge and delete source branch are **on by default**, `s` / `d` toggle them, `y` confirms |
+| `a` | (detail) turn auto-complete on, so that the PR merges by itself once all policies pass (at once if they already have), or off if it is on. Turning it on offers the same `s` / `d` toggles as `m`; `y` confirms |
 | `v` | (detail) manage reviewers of an active PR: `a` adds an optional and `A` a required reviewer, `x` removes, `t` switches required/optional, `r` reloads. In the add prompt just start typing a name or email: people from your PRs match instantly and the whole organization (users and groups) is searched after a short pause; `↑↓` choose, `enter` picks, `esc` cancels. Every change needs a `y` confirmation (reviewers are notified) |
 | `d` | (detail) mark an active PR as a draft, or publish it if it is a draft, after a `y` confirmation (publishing notifies reviewers) |
 | `X` | (detail) abandon an active PR (close without merging) after a `y` confirmation; it then disappears from the lists |

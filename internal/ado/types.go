@@ -121,7 +121,12 @@ type PR struct {
 	CreatedBy           Identity   `json:"createdBy"`
 	Repository          Repository `json:"repository"`
 	Reviewers           []Reviewer `json:"reviewers"`
+	// AutoCompleteSetBy is who turned auto-complete on; nil when it is off.
+	AutoCompleteSetBy *Identity `json:"autoCompleteSetBy"`
 }
+
+// AutoComplete reports whether the PR merges by itself once all its policies pass.
+func (p PR) AutoComplete() bool { return p.AutoCompleteSetBy != nil }
 
 // ReviewCounts tallies reviewer votes.
 type ReviewCounts struct {

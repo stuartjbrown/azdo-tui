@@ -31,6 +31,7 @@ type Backend interface {
 	BuildLog(ctx context.Context, pr ado.PR, buildID, logID int) (string, error)
 	CompletePR(ctx context.Context, pr ado.PR, opts ado.CompleteOptions) (string, error)
 	SetDraft(ctx context.Context, pr ado.PR, draft bool) error
+	SetAutoComplete(ctx context.Context, pr ado.PR, on bool, opts ado.CompleteOptions) error
 	AbandonPR(ctx context.Context, pr ado.PR) error
 	Requeue(ctx context.Context, pr ado.PR, evaluationID string) error
 	Pipelines(ctx context.Context, projectHint string) ([]ado.Pipeline, error)
@@ -573,12 +574,12 @@ func (m *Model) footer() string {
 	return line
 }
 
-const fullHelp = "p pipelines · enter detail · c resolve with claude (worktree) · o open in browser · r refresh · s sort key · S reverse · / filter · tab switch list · more pages load as you scroll · ◆ agent running  ◇ agent finished"
+const fullHelp = "p pipelines · enter detail · c resolve with claude (worktree) · o open in browser · r refresh · s sort key · S reverse · / filter · tab switch list · more pages load as you scroll · ◆ agent running  ◇ agent finished  » auto-complete on"
 
 func (m *Model) helpText() string {
 	switch m.screen {
 	case screenDetail:
-		return helpLine("↑↓", "scroll", "b", "build", "v", "reviewers", "R", "re-queue build", "m", "complete PR", "d", "draft/publish", "X", "abandon", "c", "claude", "o", "browser", "r", "reload", "esc", "back")
+		return helpLine("↑↓", "scroll", "b", "build", "v", "reviewers", "R", "re-queue build", "m", "complete PR", "a", "auto-complete", "d", "draft/publish", "X", "abandon", "c", "claude", "o", "browser", "r", "reload", "esc", "back")
 	case screenBuild:
 		if m.bs != nil && m.bs.pr.ID == 0 { // a pipeline run, not a PR build
 			return helpLine("↑↓", "move", "enter", "step log", "o", "browser", "r", "reload", "esc", "back")

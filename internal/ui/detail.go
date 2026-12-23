@@ -25,6 +25,13 @@ func renderDetail(pr ado.PR, d ado.Details, loaded bool, failed []ado.FailedBuil
 		status += " " + age(now, pr.ClosedDate) + " ago"
 	}
 	fmt.Fprintf(&b, "%s · %s ago · status: %s · merge: %s\n", pr.CreatedBy.DisplayName, age(now, pr.CreationDate), status, mergeStyle(pr.MergeStatus).Render(pr.MergeStatus))
+	if pr.AutoComplete() {
+		b.WriteString(styleGreen.Render("auto-complete: on"))
+		if by := pr.AutoCompleteSetBy.DisplayName; by != "" {
+			b.WriteString(styleDim.Render(" (set by " + by + ")"))
+		}
+		b.WriteString("\n")
+	}
 
 	section(&b, "Description")
 	if desc := strings.TrimSpace(pr.Description); desc != "" {

@@ -285,7 +285,7 @@ func TestAbandonTexts(t *testing.T) {
 	if got := c.workingText(); got != "abandoning PR #4…" {
 		t.Fatal(got)
 	}
-	if actionVerb(confirmAbandon, false) != "abandoning" {
+	if actionVerb(actionMsg{kind: confirmAbandon}) != "abandoning" {
 		t.Fatal("verb")
 	}
 }

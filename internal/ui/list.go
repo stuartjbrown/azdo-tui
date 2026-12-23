@@ -152,7 +152,7 @@ func (m *Model) scrollTo(total, rows int) {
 }
 
 func (m *Model) row(pr ado.PR, selected bool, titleW int) string {
-	marker := cell{text: m.agentMarker(pr.ID), style: styleCyan}
+	marker := cell{text: fit(m.agentMarker(pr.ID), 1) + autoCompleteMarker(pr), style: styleCyan}
 	type sized struct {
 		c cell
 		w int
@@ -196,6 +196,14 @@ func (m *Model) agentMarker(id int) string {
 	default:
 		return "◇"
 	}
+}
+
+// autoCompleteMarker shows whether the PR merges by itself once its policies pass.
+func autoCompleteMarker(pr ado.PR) string {
+	if pr.AutoComplete() {
+		return "»"
+	}
+	return ""
 }
 
 // detailsLoading counts PRs whose details are being fetched.

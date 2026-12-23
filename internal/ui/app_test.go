@@ -68,6 +68,8 @@ type fakeBackend struct {
 	buildLogErr error
 	completeErr error
 	draftErr    error
+	autoErr     error
+	autoSet     []autoCall
 	drafted     []bool
 	abandonErr  error
 	abandoned   []int
@@ -149,6 +151,31 @@ func (f *fakeBackend) SetDraft(_ context.Context, pr ado.PR, draft bool) error {
 		}
 	}
 	return f.draftErr
+}
+
+// autoCall is one SetAutoComplete call.
+type autoCall struct {
+	id   int
+	on   bool
+	opts ado.CompleteOptions
+}
+
+func (f *fakeBackend) SetAutoComplete(_ context.Context, pr ado.PR, on bool, o ado.CompleteOptions) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.autoSet = append(f.autoSet, autoCall{pr.ID, on, o})
+	if f.autoErr != nil {
+		return f.autoErr
+	}
+	for i := range f.mine { // the server now reports the new state on reload
+		if f.mine[i].ID == pr.ID {
+			f.mine[i].AutoCompleteSetBy = nil
+			if on {
+				f.mine[i].AutoCompleteSetBy = &ado.Identity{DisplayName: "Auto Setter"}
+			}
+		}
+	}
+	return nil
 }
 func (f *fakeBackend) AbandonPR(_ context.Context, pr ado.PR) error {
 	f.mu.Lock()

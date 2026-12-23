@@ -22,6 +22,7 @@ const (
 	confirmRunPipeline
 	confirmDraft // mark the PR as a draft, or publish it
 	confirmAbandon
+	confirmAutoComplete // turn auto-complete on or off
 )
 
 // confirmState is a pending, not yet confirmed, change to a PR.
@@ -37,6 +38,7 @@ type confirmState struct {
 	toggle   bool       // the add changes an existing reviewer between required and optional
 
 	draft bool // confirmDraft: the state to set (true = make it a draft)
+	auto  bool // confirmAutoComplete: the state to set
 
 	pipe   ado.Pipeline      // pipeline to run
 	branch string            // ... on this branch
@@ -50,6 +52,7 @@ type actionMsg struct {
 	status string
 	count  int
 	draft  bool // confirmDraft: the state that was set
+	auto   bool // confirmAutoComplete: the state that was set
 	err    error
 
 	done      string // reviewer actions: what was done, for the notice
@@ -81,6 +84,22 @@ func (m *Model) askComplete() tea.Cmd {
 	default:
 		// Squash merge and deleting the source branch are on by default; s and d toggle them.
 		m.confirm = &confirmState{kind: confirmComplete, pr: pr, opts: ado.CompleteOptions{Squash: true, DeleteBranch: true}}
+	}
+	return nil
+}
+
+// askAutoComplete opens the confirmation for turning auto-complete on, or off if it is on.
+func (m *Model) askAutoComplete() tea.Cmd {
+	pr, ok := m.actionPR()
+	switch {
+	case !ok || m.working != "":
+	case m.readOnly(pr):
+	case pr.AutoComplete():
+		m.confirm = &confirmState{kind: confirmAutoComplete, pr: pr}
+	case pr.IsDraft:
+		m.notice = fmt.Sprintf("PR #%d is a draft — publish it before turning on auto-complete", pr.ID)
+	default:
+		m.confirm = &confirmState{kind: confirmAutoComplete, pr: pr, auto: true, opts: ado.CompleteOptions{Squash: true, DeleteBranch: true}}
 	}
 	return nil
 }
@@ -150,11 +169,11 @@ func (m *Model) confirmKey(k tea.KeyMsg) tea.Cmd {
 		m.confirm = nil
 		m.notice = "cancelled"
 	case "s":
-		if c.kind == confirmComplete {
+		if c.hasMergeOptions() {
 			c.opts.Squash = !c.opts.Squash
 		}
 	case "d":
-		if c.kind == confirmComplete {
+		if c.hasMergeOptions() {
 			c.opts.DeleteBranch = !c.opts.DeleteBranch
 		}
 	case "ctrl+c":
@@ -163,14 +182,21 @@ func (m *Model) confirmKey(k tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// hasMergeOptions reports whether the prompt offers the squash and delete branch toggles.
+func (c *confirmState) hasMergeOptions() bool {
+	return c.kind == confirmComplete || (c.kind == confirmAutoComplete && c.auto)
+}
+
 func (m *Model) runAction(c *confirmState) tea.Cmd {
 	b := m.cfg.Backend
 	m.working = c.workingText()
 	return m.write(2*time.Minute, func(ctx context.Context) tea.Msg {
-		msg := actionMsg{kind: c.kind, id: c.pr.ID, count: len(c.evals), draft: c.draft, done: c.doneText(), pipe: c.pipe}
+		msg := actionMsg{kind: c.kind, id: c.pr.ID, count: len(c.evals), draft: c.draft, auto: c.auto, done: c.doneText(), pipe: c.pipe}
 		switch c.kind {
 		case confirmDraft:
 			msg.err = b.SetDraft(ctx, c.pr, c.draft)
+		case confirmAutoComplete:
+			msg.err = b.SetAutoComplete(ctx, c.pr, c.auto, c.opts)
 		case confirmAbandon:
 			msg.err = b.AbandonPR(ctx, c.pr)
 		case confirmRunPipeline:
@@ -217,6 +243,8 @@ func (c *confirmState) workingText() string {
 		return fmt.Sprintf("starting %s on %s…", c.pipe.Name, c.branch)
 	case confirmAbandon:
 		return fmt.Sprintf("abandoning PR #%d…", c.pr.ID)
+	case confirmAutoComplete:
+		return fmt.Sprintf("turning %s auto-complete of PR #%d…", onOff(c.auto), c.pr.ID)
 	case confirmDraft:
 		if c.draft {
 			return fmt.Sprintf("marking PR #%d as a draft…", c.pr.ID)
@@ -238,12 +266,14 @@ func (c *confirmState) doneText() string {
 }
 
 // actionVerb phrases a failed action: "<verb> PR #N failed".
-func actionVerb(k confirmKind, draft bool) string {
-	switch k {
+func actionVerb(msg actionMsg) string {
+	switch msg.kind {
+	case confirmAutoComplete:
+		return "turning " + onOff(msg.auto) + " auto-complete of"
 	case confirmAbandon:
 		return "abandoning"
 	case confirmDraft:
-		if draft {
+		if msg.draft {
 			return "marking as draft"
 		}
 		return "publishing"
@@ -263,7 +293,7 @@ func (m *Model) onAction(msg actionMsg) tea.Cmd {
 		return m.onRunAction(msg)
 	}
 	if msg.err != nil {
-		m.notice = fmt.Sprintf("%s PR #%d failed: %s", actionVerb(msg.kind, msg.draft), msg.id, oneLine(msg.err.Error(), max(m.contentW()-30, 20)))
+		m.notice = fmt.Sprintf("%s PR #%d failed: %s", actionVerb(msg), msg.id, oneLine(msg.err.Error(), max(m.contentW()-30, 20)))
 		return nil
 	}
 	if msg.kind == confirmAddReviewer || msg.kind == confirmRemoveReviewer {
@@ -272,6 +302,9 @@ func (m *Model) onAction(msg actionMsg) tea.Cmd {
 	}
 	if msg.kind == confirmDraft {
 		return m.onDraftChanged(msg)
+	}
+	if msg.kind == confirmAutoComplete {
+		return m.onAutoCompleteChanged(msg)
 	}
 	if msg.kind == confirmAbandon {
 		m.notice = fmt.Sprintf("PR #%d abandoned", msg.id)
@@ -298,19 +331,36 @@ func (m *Model) onAction(msg actionMsg) tea.Cmd {
 
 // onDraftChanged shows the new draft state at once and reloads the lists to confirm it.
 func (m *Model) onDraftChanged(msg actionMsg) tea.Cmd {
-	for _, list := range m.prs {
-		for i := range list {
-			if list[i].ID == msg.id {
-				list[i].IsDraft = msg.draft
-			}
-		}
-	}
-	m.refreshDetailContent()
+	m.updatePR(msg.id, func(pr *ado.PR) { pr.IsDraft = msg.draft })
 	m.notice = fmt.Sprintf("PR #%d published", msg.id)
 	if msg.draft {
 		m.notice = fmt.Sprintf("PR #%d is now a draft", msg.id)
 	}
 	return m.reload()
+}
+
+// onAutoCompleteChanged shows the new auto-complete state at once and reloads the lists to confirm it
+// (they also say who set it, and whether the PR was merged right away).
+func (m *Model) onAutoCompleteChanged(msg actionMsg) tea.Cmd {
+	var by *ado.Identity
+	if msg.auto {
+		by = &ado.Identity{}
+	}
+	m.updatePR(msg.id, func(pr *ado.PR) { pr.AutoCompleteSetBy = by })
+	m.notice = fmt.Sprintf("PR #%d: auto-complete is %s", msg.id, onOff(msg.auto))
+	return m.reload()
+}
+
+// updatePR changes a loaded PR on every tab and redraws the detail screen.
+func (m *Model) updatePR(id int, change func(*ado.PR)) {
+	for _, list := range m.prs {
+		for i := range list {
+			if list[i].ID == id {
+				change(&list[i])
+			}
+		}
+	}
+	m.refreshDetailContent()
 }
 
 // confirmText is the prompt shown while a confirmation is pending.
@@ -326,6 +376,8 @@ func (m *Model) confirmText() string {
 		return c.runText()
 	case confirmDraft:
 		return c.draftText()
+	case confirmAutoComplete:
+		return c.autoCompleteText()
 	case confirmAbandon:
 		return fmt.Sprintf("Abandon PR #%d “%s” (it is closed without merging; reviewers are notified)?  y confirm · n cancel", c.pr.ID, c.pr.Title)
 	case confirmRemoveReviewer:
@@ -335,8 +387,28 @@ func (m *Model) confirmText() string {
 		return fmt.Sprintf("Re-queue %d build(s) of PR #%d (%s)?  y confirm · n cancel",
 			len(c.evals), c.pr.ID, strings.Join(c.names, ", "))
 	}
-	return fmt.Sprintf("Complete PR #%d “%s” into %s?  squash %s (s) · delete source branch %s (d) · y confirm · n cancel",
-		c.pr.ID, c.pr.Title, ado.Branch(c.pr.TargetRef), checkbox(c.opts.Squash), checkbox(c.opts.DeleteBranch))
+	return fmt.Sprintf("Complete PR #%d “%s” into %s?  %s",
+		c.pr.ID, c.pr.Title, ado.Branch(c.pr.TargetRef), c.mergeOptionsText())
+}
+
+// mergeOptionsText lists the merge option toggles and the keys of the prompt.
+func (c *confirmState) mergeOptionsText() string {
+	return fmt.Sprintf("squash %s (s) · delete source branch %s (d) · y confirm · n cancel", checkbox(c.opts.Squash), checkbox(c.opts.DeleteBranch))
+}
+
+// autoCompleteText leaves out the PR's title so that the keys fit on the line.
+func (c *confirmState) autoCompleteText() string {
+	if !c.auto {
+		return fmt.Sprintf("Turn off auto-complete of PR #%d?  y confirm · n cancel", c.pr.ID)
+	}
+	return fmt.Sprintf("Auto-complete PR #%d (merges once all policies pass, maybe at once)?  %s", c.pr.ID, c.mergeOptionsText())
+}
+
+func onOff(on bool) string {
+	if on {
+		return "on"
+	}
+	return "off"
 }
 
 func (c *confirmState) draftText() string {

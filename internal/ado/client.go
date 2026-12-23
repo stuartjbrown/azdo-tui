@@ -582,6 +582,16 @@ func (c *Client) SetDraft(ctx context.Context, pr PR, draft bool) error {
 	return err
 }
 
+// SetAutoComplete turns auto-complete of an active PR on, with the given merge options, or off (opts are then ignored).
+func (c *Client) SetAutoComplete(ctx context.Context, pr PR, on bool, opts CompleteOptions) error {
+	args := c.scope("repos", "pr", "update", "--id", strconv.Itoa(pr.ID), "--auto-complete", strconv.FormatBool(on))
+	if on { // always explicit: az keeps the options saved on the PR for the ones that are left out
+		args = append(args, "--squash", strconv.FormatBool(opts.Squash), "--delete-source-branch", strconv.FormatBool(opts.DeleteBranch))
+	}
+	_, err := c.run.Run(ctx, args...)
+	return err
+}
+
 // AbandonPR closes an active PR without merging it.
 func (c *Client) AbandonPR(ctx context.Context, pr PR) error {
 	_, err := c.run.Run(ctx, c.scope("repos", "pr", "update", "--id", strconv.Itoa(pr.ID), "--status", "abandoned")...)
