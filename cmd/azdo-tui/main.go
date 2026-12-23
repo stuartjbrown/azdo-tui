@@ -54,6 +54,7 @@ func parseFlags(args []string, home string, errOut io.Writer) (options, error) {
 
 func buildModel(o options) *ui.Model {
 	client := ado.NewClient(ado.ExecRunner{}, o.org, o.project)
+	client.EnableREST()
 	return ui.New(ui.Config{
 		Backend: client,
 		Launcher: agent.Launcher{

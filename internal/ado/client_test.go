@@ -177,14 +177,14 @@ const threadsJSON = `{"value":[
 
 func TestPolicies(t *testing.T) {
 	f := &fakeRunner{responses: map[string]string{"policy list --id 9": policiesJSON}}
-	ps, err := NewClient(f, "", "").Policies(context.Background(), 9)
+	ps, err := NewClient(f, "", "").Policies(context.Background(), PR{ID: 9})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(ps) != 2 || ps[0].BuildID != 42 || !ps[0].IsBuild() || !ps[0].IsBlocking || ps[0].Name != "Build" || ps[1].IsBuild() {
 		t.Fatalf("unexpected policies: %+v", ps)
 	}
-	if _, err := NewClient(&fakeRunner{errs: map[string]error{"policy": errors.New("x")}}, "", "").Policies(context.Background(), 9); err == nil {
+	if _, err := NewClient(&fakeRunner{errs: map[string]error{"policy": errors.New("x")}}, "", "").Policies(context.Background(), PR{ID: 9}); err == nil {
 		t.Fatal("want error")
 	}
 }

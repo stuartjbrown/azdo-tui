@@ -62,6 +62,7 @@ type Repository struct {
 	WebURL    string `json:"webUrl"`
 	URL       string `json:"url"` // REST URL: https://dev.azure.com/<org>/<projectId>/_apis/git/repositories/<id>
 	Project   struct {
+		ID   string `json:"id"`
 		Name string `json:"name"`
 	} `json:"project"`
 }

@@ -111,21 +111,40 @@ func (p Pipeline) LastURL() string {
 	return p.Last.URL
 }
 
-// configuredProject is the default project of `az devops configure`, read once ("" if there is none).
-func (c *Client) configuredProject(ctx context.Context) string {
+// configured returns the defaults of `az devops configure`, read once ("" for what is not set).
+func (c *Client) configured(ctx context.Context) (org, project string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.configRead {
-		c.configRead = true
-		if out, err := c.run.Run(ctx, "devops", "configure", "-l"); err == nil {
-			for _, line := range strings.Split(string(out), "\n") {
-				if k, v, ok := strings.Cut(line, "="); ok && strings.TrimSpace(k) == "project" {
-					c.configProject = strings.TrimSpace(v)
-				}
-			}
+		out, err := c.run.Run(ctx, "devops", "configure", "-l")
+		c.configRead = ctx.Err() == nil // a cancelled read says nothing: the next caller asks again
+		if err == nil {
+			c.configOrg, c.configProject = parseConfig(string(out))
 		}
 	}
-	return c.configProject
+	return c.configOrg, c.configProject
+}
+
+func parseConfig(out string) (org, project string) {
+	for _, line := range strings.Split(out, "\n") {
+		k, v, _ := strings.Cut(line, "=")
+		switch strings.TrimSpace(k) {
+		case "organization":
+			org = strings.TrimSpace(v)
+		case "project":
+			project = strings.TrimSpace(v)
+		}
+	}
+	return org, project
+}
+
+// organization is the organization URL: the one given on the command line, else the az default.
+func (c *Client) organization(ctx context.Context) string {
+	if c.Org != "" {
+		return c.Org
+	}
+	org, _ := c.configured(ctx)
+	return org
 }
 
 // pipelineProject is the project to query: the one given on the command line, the az default, else the hint.
@@ -133,7 +152,7 @@ func (c *Client) pipelineProject(ctx context.Context, hint string) (string, erro
 	if c.Project != "" {
 		return c.Project, nil
 	}
-	if p := c.configuredProject(ctx); p != "" {
+	if _, p := c.configured(ctx); p != "" {
 		return p, nil
 	}
 	if hint != "" {

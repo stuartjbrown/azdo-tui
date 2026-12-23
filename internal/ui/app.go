@@ -138,7 +138,7 @@ func New(cfg Config) *Model {
 		cfg.Now = time.Now
 	}
 	if cfg.Concurrency < 1 {
-		cfg.Concurrency = 3 // each PR runs two az calls at once
+		cfg.Concurrency = 8 // each PR makes two or three requests at once
 	}
 	ti := textinput.New()
 	ti.Prompt = "/ "

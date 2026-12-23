@@ -2,7 +2,12 @@
 
 A terminal dashboard for your open Azure DevOps pull requests, with Claude embedded to fix them.
 
-It uses the `az` CLI (with the `azure-devops` extension) and your existing `az login`; no tokens are handled by this tool.
+It uses the `az` CLI (with the `azure-devops` extension) and your existing `az login`.
+
+Pull request details are read directly from the Azure DevOps REST API, which avoids starting an `az` process per request. For
+that the tool gets a short-lived access token from `az account get-access-token`. The token is held in memory only, is sent only
+over HTTPS to `dev.azure.com` or `*.visualstudio.com`, and is never logged or written to disk. Where that is not possible (for
+example with a PAT-only login or an on-premises server) reads go through `az`, as all changes always do.
 
 ## Run
 

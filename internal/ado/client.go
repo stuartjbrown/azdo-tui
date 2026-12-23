@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	neturl "net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,14 +20,17 @@ const (
 	maxStepErrors      = 20  // error messages reported per step
 )
 
-// Client fetches pull request data through a Runner.
+// Client fetches pull request data through a Runner, and over REST once EnableREST was called.
 type Client struct {
-	run     Runner
-	Org     string
-	Project string
+	run       Runner
+	rest      *restClient   // nil: every read goes through az
+	fallbacks chan struct{} // a slot for each az process that stands in for a REST read
+	Org       string
+	Project   string
 
 	mu            sync.Mutex
 	configRead    bool                // `az devops configure -l` was read
+	configOrg     string              // ... its organization URL
 	configProject string              // ... and its project
 	meta          map[int][2]string   // pipeline id → repository id, default branch
 	branches      map[string][]string // repository id → branch names
@@ -34,7 +38,7 @@ type Client struct {
 
 // NewClient returns a Client. Empty org/project fall back to `az devops configure` defaults.
 func NewClient(r Runner, org, project string) *Client {
-	return &Client{run: r, Org: org, Project: project}
+	return &Client{run: r, fallbacks: make(chan struct{}, maxFallbackRuns), Org: org, Project: project}
 }
 
 func (c *Client) scope(args ...string) []string {
@@ -138,7 +142,7 @@ func (c *Client) Details(ctx context.Context, pr PR) Details {
 	var errPolicies, errThreads, errConflicts error
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); d.Policies, errPolicies = c.Policies(ctx, pr.ID) }()
+	go func() { defer wg.Done(); d.Policies, errPolicies = c.Policies(ctx, pr) }()
 	go func() { defer wg.Done(); d.Threads, errThreads = c.Threads(ctx, pr) }()
 	if pr.HasConflicts() { // an extra call only where it is needed: the network can be slow
 		wg.Add(1)
@@ -150,8 +154,8 @@ func (c *Client) Details(ctx context.Context, pr PR) Details {
 }
 
 // Policies returns the policy evaluations of a PR.
-func (c *Client) Policies(ctx context.Context, id int) ([]Policy, error) {
-	var raw []struct {
+func (c *Client) Policies(ctx context.Context, pr PR) ([]Policy, error) {
+	var raw list[struct {
 		Status        string `json:"status"`
 		EvaluationID  string `json:"evaluationId"`
 		Configuration struct {
@@ -163,9 +167,14 @@ func (c *Client) Policies(ctx context.Context, id int) ([]Policy, error) {
 		Context *struct {
 			BuildID int `json:"buildId"`
 		} `json:"context"`
+	}]
+	id, projectID := strconv.Itoa(pr.ID), pr.Repository.Project.ID
+	r := request{az: c.azCommand(c.scope("repos", "pr", "policy", "list", "--id", id)...)}
+	if projectID != "" {
+		r.path = []string{projectID, "_apis", "policy", "evaluations"}
+		r.query = neturl.Values{"artifactId": {"vstfs:///CodeReview/CodeReviewId/" + projectID + "/" + id}, "api-version": {"7.1-preview.1"}}
 	}
-	args := c.scope("repos", "pr", "policy", "list", "--id", strconv.Itoa(id))
-	if err := c.getJSON(ctx, &raw, args...); err != nil {
+	if err := c.read(ctx, &raw, r); err != nil {
 		return nil, err
 	}
 	out := make([]Policy, 0, len(raw))
@@ -211,9 +220,7 @@ type conflictsResponse struct {
 // Conflicts returns the unresolved merge conflicts of a PR.
 func (c *Client) Conflicts(ctx context.Context, pr PR) ([]Conflict, error) {
 	var resp conflictsResponse
-	args := c.invokeArgs("git", "pullRequestConflicts", "project="+c.projectFor(pr),
-		"repositoryId="+pr.Repository.ID, "pullRequestId="+strconv.Itoa(pr.ID))
-	if err := c.getJSON(ctx, &resp, args...); err != nil {
+	if err := c.read(ctx, &resp, c.pullRequestRead(pr, "pullRequestConflicts", "conflicts")); err != nil {
 		return nil, err
 	}
 	var out []Conflict
@@ -233,9 +240,7 @@ func (c *Client) Conflicts(ctx context.Context, pr PR) ([]Conflict, error) {
 // Threads returns the human (non-system) comment threads of a PR.
 func (c *Client) Threads(ctx context.Context, pr PR) ([]Thread, error) {
 	var resp threadsResponse
-	args := c.invokeArgs("git", "pullRequestThreads", "project="+c.projectFor(pr),
-		"repositoryId="+pr.Repository.ID, "pullRequestId="+strconv.Itoa(pr.ID))
-	if err := c.getJSON(ctx, &resp, args...); err != nil {
+	if err := c.read(ctx, &resp, c.pullRequestRead(pr, "pullRequestThreads", "threads")); err != nil {
 		return nil, err
 	}
 	var out []Thread
@@ -258,6 +263,20 @@ func (c *Client) Threads(ctx context.Context, pr PR) ([]Thread, error) {
 		}
 	}
 	return out, nil
+}
+
+// pullRequestRead describes reading a collection of a PR; invoke is the name `az devops invoke` knows it by.
+func (c *Client) pullRequestRead(pr PR, invoke, collection string) request {
+	project, id := c.projectFor(pr), strconv.Itoa(pr.ID)
+	return request{
+		path: pullRequestPath(project, pr, collection),
+		az: c.azCommand(c.invokeArgs("git", invoke, "project="+project,
+			"repositoryId="+pr.Repository.ID, "pullRequestId="+id)...),
+	}
+}
+
+func pullRequestPath(project string, pr PR, collection string) []string {
+	return []string{project, "_apis", "git", "repositories", pr.Repository.ID, "pullRequests", strconv.Itoa(pr.ID), collection}
 }
 
 func (c *Client) projectFor(pr PR) string {
@@ -543,10 +562,7 @@ func (c *Client) Reviewers(ctx context.Context, pr PR) ([]Reviewer, error) {
 	return out, nil
 }
 
-const (
-	adoResourceID = "499b84ac-1321-427f-aa17-267ca6975798" // Azure DevOps, for az rest tokens
-	minSearchLen  = 2
-)
+const minSearchLen = 2
 
 // SearchPeople looks up users and groups of the organization whose name or
 // mail matches the query, with the identity picker the web UI uses.
