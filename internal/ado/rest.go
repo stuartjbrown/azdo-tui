@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	neturl "net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -29,7 +30,7 @@ var errUnavailable = errors.New("REST is not available")
 // request is a read that changes nothing on the server, described once for REST and once for az.
 type request struct {
 	org   string        // organization URL; empty for the client's own
-	path  []string      // URL segments after the organization; empty when REST cannot express the read
+	path  []string      // URL segments after the organization; nil when only az can answer
 	query neturl.Values // api-version is added when missing
 	body  []byte        // sent as a POST when set (previews and searches), else the request is a GET
 	az    func(ctx context.Context, out any) error
@@ -79,7 +80,7 @@ func (c *Client) EnableREST() { c.rest = newRESTClient(c.run) }
 
 // read answers a request over REST, or through az when REST is off or unavailable.
 func (c *Client) read(ctx context.Context, out any, r request) error {
-	if c.rest != nil && len(r.path) > 0 {
+	if c.rest != nil && r.complete() {
 		if r.org == "" {
 			r.org = c.organization(ctx)
 		}
@@ -112,6 +113,9 @@ func trustedOrg(org string) bool {
 	return host == "dev.azure.com" || strings.HasSuffix(host, ".visualstudio.com")
 }
 
+// complete reports whether REST can express the read: every part of the address must be known.
+func (r request) complete() bool { return len(r.path) > 0 && !slices.Contains(r.path, "") }
+
 func (r request) url() string {
 	var b strings.Builder
 	b.WriteString(strings.TrimRight(r.org, "/"))
@@ -132,6 +136,9 @@ func (r *restClient) do(ctx context.Context, req request, out any) error {
 	resp, err := r.signedIn(ctx, req.url(), req.body)
 	if err != nil {
 		return err
+	}
+	if resp.status == http.StatusNoContent {
+		return nil // there is nothing yet, e.g. no timeline for a queued build
 	}
 	if resp.status != http.StatusOK {
 		return resp.failure(req)
