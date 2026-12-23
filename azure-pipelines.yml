@@ -1,0 +1,22 @@
+trigger:
+  branches:
+    include: [master]
+pr:
+  branches:
+    include: [master]
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - task: GoTool@0
+    inputs:
+      version: '1.27.3'
+  - script: gofmt -l . | (! grep .)
+    displayName: gofmt
+  - script: go vet ./...
+    displayName: go vet
+  - script: go test -race -coverprofile=coverage.out ./...
+    displayName: go test
+  - script: go tool cover -func=coverage.out | tail -1
+    displayName: coverage summary
