@@ -2,6 +2,7 @@ package ado
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
@@ -150,6 +151,49 @@ func TestSetDraft(t *testing.T) {
 	bad := &fakeRunner{errs: map[string]error{"pr update": errors.New("denied")}}
 	if err := NewClient(bad, "", "").SetDraft(context.Background(), PR{ID: 5}, true); err == nil {
 		t.Fatal("want error")
+	}
+}
+
+func TestSetAutoComplete(t *testing.T) {
+	for _, tc := range []struct {
+		on   bool
+		opts CompleteOptions
+		want string
+	}{
+		{true, CompleteOptions{Squash: true, DeleteBranch: true}, "--auto-complete true --squash true --delete-source-branch true"},
+		{true, CompleteOptions{Squash: true}, "--auto-complete true --squash true --delete-source-branch false"},
+		{true, CompleteOptions{DeleteBranch: true}, "--auto-complete true --squash false --delete-source-branch true"},
+		{false, CompleteOptions{Squash: true}, "--auto-complete false"},
+	} {
+		f := &fakeRunner{responses: map[string]string{"repos pr update": ""}} // empty output must not be an error
+		if err := NewClient(f, "org", "Demo").SetAutoComplete(context.Background(), PR{ID: 5}, tc.on, tc.opts); err != nil {
+			t.Fatal(err)
+		}
+		// The scope flags may stand anywhere; compare the call without them.
+		got := strings.NewReplacer(" --org org", "", " --project Demo", "").Replace(f.calls[0])
+		if !strings.Contains(got, "--id 5 "+tc.want) || strings.Contains(got, "--squash") != tc.on || got == f.calls[0] {
+			t.Errorf("%+v: call %s", tc, f.calls[0])
+		}
+	}
+	bad := &fakeRunner{errs: map[string]error{"pr update": errors.New("denied")}}
+	if err := NewClient(bad, "", "").SetAutoComplete(context.Background(), PR{ID: 5}, true, CompleteOptions{}); err == nil {
+		t.Fatal("want error")
+	}
+}
+
+func TestAutoCompleteParsing(t *testing.T) {
+	for in, want := range map[string]string{
+		`{"pullRequestId":1}`:                                             "",
+		`{"pullRequestId":1,"autoCompleteSetBy":null}`:                    "",
+		`{"pullRequestId":1,"autoCompleteSetBy":{"displayName":"Ada L"}}`: "Ada L",
+	} {
+		var pr PR
+		if err := json.Unmarshal([]byte(in), &pr); err != nil {
+			t.Fatal(err)
+		}
+		if pr.AutoComplete() != (want != "") || (want != "" && pr.AutoCompleteSetBy.DisplayName != want) {
+			t.Errorf("%s: %+v", in, pr.AutoCompleteSetBy)
+		}
 	}
 }
 

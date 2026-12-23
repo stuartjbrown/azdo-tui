@@ -592,7 +592,7 @@ func TestConfirmationTextAndVerbsForReviewerActions(t *testing.T) {
 	if got := c.workingText(); !strings.Contains(got, "removing N from PR #3") {
 		t.Fatal(got)
 	}
-	if actionVerb(confirmComplete, false) != "completing" || actionVerb(confirmRequeue, false) != "re-queuing" {
+	if actionVerb(actionMsg{kind: confirmComplete}) != "completing" || actionVerb(actionMsg{kind: confirmRequeue}) != "re-queuing" {
 		t.Fatal("verbs")
 	}
 	if got := (&confirmState{kind: confirmComplete, pr: ado.PR{ID: 3}}).workingText(); !strings.Contains(got, "completing") {

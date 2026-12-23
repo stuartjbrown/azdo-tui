@@ -149,9 +149,9 @@ func TestChangesOnlyEverUseAz(t *testing.T) {
 	ctx, pr := context.Background(), restPR()
 	_, errComplete := c.CompletePR(ctx, pr, CompleteOptions{})
 	_, errQueue := c.QueueRun(ctx, Pipeline{ID: 1, Project: "Demo"}, "b", nil, nil)
-	err := errors.Join(errComplete, errQueue, c.SetDraft(ctx, pr, true), c.AbandonPR(ctx, pr), c.Requeue(ctx, pr, "e"),
+	err := errors.Join(errComplete, errQueue, c.SetDraft(ctx, pr, true), c.SetAutoComplete(ctx, pr, true, CompleteOptions{}), c.AbandonPR(ctx, pr), c.Requeue(ctx, pr, "e"),
 		c.AddReviewer(ctx, pr, "x", false), c.RemoveReviewer(ctx, pr, "x"))
-	if err != nil || len(server.calls) != 0 || runner.issued != 0 || len(runner.calls) != 7 {
+	if err != nil || len(server.calls) != 0 || runner.issued != 0 || len(runner.calls) != 8 {
 		t.Fatalf("%v http=%v az=%v", err, server.calls, runner.calls)
 	}
 }

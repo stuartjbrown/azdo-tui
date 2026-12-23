@@ -144,6 +144,8 @@ func (m *Model) detailKey(k tea.KeyMsg) tea.Cmd {
 		return m.openBuild()
 	case "m":
 		return m.askComplete()
+	case "a":
+		return m.askAutoComplete()
 	case "R":
 		return m.askRequeue()
 	case "d":
